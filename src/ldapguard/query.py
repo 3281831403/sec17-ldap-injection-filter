@@ -19,6 +19,7 @@ MAX_DEPTH = 2
 MAX_PAGE = 100
 MAX_RDNS = 8
 DN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,31}$")
+DN_HEX = re.compile(r"[0-9A-Fa-f]{2}")
 UNIT = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 ATTR = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 VALUE = re.compile(r"^[\x00-\x7e]{0,64}$")
@@ -87,7 +88,7 @@ def _rejected(stage, reason):
 def _escape_dn(value):
     out = []
     for char in value:
-        if char in "\\+\"<>;=#":
+        if char in "\\,+\"<>;=#":
             out.append("\\" + char)
         elif char == "\x00":
             out.append("\\00")
@@ -99,10 +100,10 @@ def _escape_dn(value):
 def _escape_filter(value):
     out = []
     for char in value:
-        if char in "\\()":
+        if char in "\\*()":
             out.append("\\%02x" % ord(char))
         elif char == "\x00":
-            out.append(char)
+            out.append("\\00")
         else:
             out.append(char)
     return "".join(out)
@@ -123,30 +124,47 @@ def parse_dn(text):
     """Split a distinguished name into normalised (type, value) pairs."""
     value = _text(text, 256)
     triples = []
-    name = []
+    label = []
     payload = []
     in_value = False
+    seen_eq = False
+
+    def emit(char):
+        (payload if in_value else label).append(char)
+
     index = 0
     while index < len(value):
         char = value[index]
+        if char == "\\":
+            index += 1
+            if index >= len(value):
+                _fail()
+            pair = value[index : index + 2]
+            if len(pair) == 2 and DN_HEX.fullmatch(pair) is not None:
+                emit(chr(int(pair, 16)))
+                index += 2
+                continue
+            emit(value[index])
+            index += 1
+            continue
         if char == "=" and not in_value:
             in_value = True
-            index += 1
-            continue
-        if char == ",":
-            triples.append((name, payload))
-            name, payload, in_value = [], [], False
-            index += 1
-            continue
-        (payload if in_value else name).append(char)
+            seen_eq = True
+        elif char == ",":
+            triples.append((label, payload, seen_eq))
+            label, payload, in_value, seen_eq = [], [], False, False
+        else:
+            emit(char)
         index += 1
-    triples.append((name, payload))
+    triples.append((label, payload, seen_eq))
     parsed = []
-    for raw_name, raw_value in triples:
-        label = "".join(raw_name).strip()
-        if DN_NAME.match(label) is None:
+    for raw_name, raw_value, has_eq in triples:
+        if not has_eq:
             _fail()
-        parsed.append((label.lower(), "".join(raw_value)))
+        name = "".join(raw_name).strip()
+        if DN_NAME.match(name) is None:
+            _fail()
+        parsed.append((name.lower(), "".join(raw_value)))
     if not 1 <= len(parsed) <= MAX_RDNS:
         _fail()
     return parsed
@@ -176,7 +194,7 @@ def compile_directory(document):
             _fail()
         ops.append(item)
     depth = _int(raw["max_depth"], 1, MAX_DEPTH)
-    page = _int(raw["max_page"], 1, MAX_PAGE + 1)
+    page = _int(raw["max_page"], 1, MAX_PAGE)
     return {
         "state": "parsed",
         "stage": "parse",
@@ -219,10 +237,9 @@ def check_scope(dn_state):
     base = dn_state["base_rdns"]
     rdns = dn_state["rdns"]
     span = len(rdns) - len(base)
-    if span < 1 or span > dn_state["max_depth"] + 1:
+    if span < 1 or span > dn_state["max_depth"]:
         return _skip("scope", "depth")
-    tail = rdns[len(rdns) - len(base) :]
-    if not dn_state["dn"].lower().endswith(dn_state["base_dn"].lower()):
+    if rdns[len(rdns) - len(base) :] != base:
         return _skip("scope", "base")
     state = dict(dn_state)
     state.update(
@@ -245,9 +262,9 @@ def check_filter(scoped, request):
     value = _text(req["value"], 64, 0)
     if VALUE.match(value) is None:
         _fail()
-    if name not in scoped["attributes"] and not any(item.startswith(name) for item in scoped["attributes"]):
+    if name not in scoped["attributes"]:
         return _skip("filter", "attribute")
-    if not any(item.startswith(operator[:1]) for item in scoped["ops"]):
+    if operator not in scoped["ops"]:
         return _skip("filter", "operator")
     state = dict(scoped)
     state.update(
@@ -298,7 +315,7 @@ def paginate(queried, hits, start, limit):
         entries.append(_text(item, 192, 8))
     total = len(entries)
     first = _int(start, 1, max(total, 1))
-    size = min(limit, queried["max_page"])
+    size = _int(limit, 1, queried["max_page"])
     page = entries[first - 1 : first - 1 + size]
     return {
         "state": "paged",
